@@ -371,6 +371,25 @@ class SurugayaSearch:
         except Exception:
             pass  # Diagnostics must never break the solve attempt.
 
+    async def _click_turnstile(self, page) -> None:
+        """Humanized click on the Cloudflare Turnstile checkbox of an arbitrary page.
+
+        Tries the checkbox inside the challenge iframe first, then falls back to a
+        mouse click at the widget's on-page location. Never raises; a non-interactive
+        trust challenge simply has nothing to click.
+        """
+        selector = 'iframe[src*="challenges.cloudflare.com"]'
+        try:
+            box = page.frame_locator(selector).locator('input[type="checkbox"], label, body').first
+            await box.click(timeout=4000)
+        except Exception:
+            try:  # Fall back to a humanized click at the widget's on-page location.
+                rect = await page.locator(selector).first.bounding_box()
+                if rect:
+                    await page.mouse.click(rect["x"] + 30, rect["y"] + rect["height"] / 2)
+            except Exception:
+                pass
+
     async def _solve_challenge(self) -> bool:
         """Best-effort humanized click on the Cloudflare Turnstile checkbox.
 
@@ -379,18 +398,8 @@ class SurugayaSearch:
         to click and will simply return False for the cooldown fallback to handle.
         """
         await self._capture_challenge()
-        selector = 'iframe[src*="challenges.cloudflare.com"]'
         for _ in range(2):
-            try:
-                box = self.page.frame_locator(selector).locator('input[type="checkbox"], label, body').first
-                await box.click(timeout=4000)
-            except Exception:
-                try:  # Fall back to a humanized click at the widget's on-page location.
-                    rect = await self.page.locator(selector).first.bounding_box()
-                    if rect:
-                        await self.page.mouse.click(rect["x"] + 30, rect["y"] + rect["height"] / 2)
-                except Exception:
-                    pass
+            await self._click_turnstile(self.page)
             if await self._results_ready(12000):
                 return True
             if self._cloudflare_frame() is None:
@@ -440,10 +449,29 @@ class SurugayaSearch:
                 browser_version=configuration["version"], env=browser_child_environment(), args=args)
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             await page.goto(surugaya_search_url("フィギュア"), wait_until="domcontentloaded", timeout=60000)
-            for _ in range(45):  # 最多約 90 秒等待自動放行
-                cleared = not any(urlparse(f.url).hostname == "challenges.cloudflare.com" for f in page.frames)
-                if cleared and await page.locator('#search_header').count():
+
+            def cf_present() -> bool:
+                return any(urlparse(f.url).hostname == "challenges.cloudflare.com" for f in page.frames)
+
+            # 先給幾秒看會不會自動放行；若畫面停在核取方塊，就主動點掉它
+            # （有畫面的瀏覽器信譽高，點了幾乎都能過），最多點 3 次。
+            captured = False
+            clicks = 0
+            for i in range(45):  # 最多約 90 秒
+                if not cf_present() and await page.locator('#search_header').count():
                     return True
+                if cf_present() and i >= 2 and clicks < 3 and (i - 2) % 3 == 0:
+                    if not captured:
+                        try:
+                            base = Path(os.environ.get("MONITOR_STATE_PATH",
+                                        Path(__file__).parent / ".state/seen.enc")).parent / "surugaya-challenge"
+                            base.mkdir(parents=True, exist_ok=True)
+                            await page.screenshot(path=str(base / f"reseed-{datetime.now(JST).strftime('%Y%m%d-%H%M%S')}.png"))
+                        except Exception:
+                            pass
+                        captured = True
+                    await self._click_turnstile(page)
+                    clicks += 1
                 await page.wait_for_timeout(2000)
             return False
         except Exception:

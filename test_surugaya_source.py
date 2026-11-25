@@ -77,6 +77,86 @@ class SurugayaTests(unittest.TestCase):
         self.assertTrue(source.verification_required)
         source._reseed_clearance.assert_awaited_once()  # Only one reseed attempt per cycle.
 
+    def test_headed_reseed_clicks_the_checkbox_when_it_does_not_auto_clear(self):
+        """畫面停在核取方塊時，有畫面重取要主動點掉它，不是乾等逾時。"""
+        from pathlib import Path
+        import os
+        import sys
+
+        class FakeLoc:
+            def __init__(self, page, kind):
+                self.page, self.kind = page, kind
+
+            @property
+            def first(self):
+                return self
+
+            async def click(self, timeout=None):
+                self.page.clicks += 1
+                self.page.cleared = True  # 點一下核取方塊後挑戰消失、搜尋頁出現。
+
+            async def count(self):
+                return 1 if self.kind == "header" and self.page.cleared else 0
+
+            async def bounding_box(self):
+                return None
+
+        class FakeFrameLoc:
+            def __init__(self, page):
+                self.page = page
+
+            def locator(self, _selector):
+                return FakeLoc(self.page, "checkbox")
+
+        class FakePage:
+            def __init__(self):
+                self.clicks = 0
+                self.cleared = False
+                self.mouse = SimpleNamespace(click=AsyncMock())
+
+            @property
+            def frames(self):
+                ok = SimpleNamespace(url="https://www.suruga-ya.jp/")
+                if self.cleared:
+                    return [ok]
+                return [ok, SimpleNamespace(url="https://challenges.cloudflare.com/x")]
+
+            async def goto(self, *a, **k):
+                pass
+
+            def locator(self, selector):
+                return FakeLoc(self, "header" if "search_header" in selector else "other")
+
+            def frame_locator(self, _selector):
+                return FakeFrameLoc(self)
+
+            async def wait_for_timeout(self, _ms):
+                pass
+
+            async def screenshot(self, path=None):
+                pass
+
+        page = FakePage()
+        context = SimpleNamespace(pages=[page], close=AsyncMock())
+        launch = AsyncMock(return_value=context)
+        configuration = {"profile": Path(".state/example-profile"),
+                         "temporary": Path(".state/example-tmp"), "version": "146.0.7680.177.5"}
+
+        async def run():
+            async with SurugayaSearch() as source:
+                return await source._reseed_clearance()
+
+        with patch.dict(os.environ, {"SURUGAYA_BROWSER_BACKEND": "cloakbrowser", "WATCHLIST_JSON": "private-example",
+                                     "DISCORD_WEBHOOK_URL": "private-example", "MONITOR_STATE_KEY": "private-example"}), \
+                patch.dict(sys.modules, {"cloakbrowser": SimpleNamespace(launch_persistent_context_async=launch)}), \
+                patch("surugaya_source.configure_browser_driver"), \
+                patch("surugaya_source.configure_cloak_runtime", return_value=configuration), \
+                patch("surugaya_source.browser_child_environment", return_value={}):
+            cleared = asyncio.run(run())
+        self.assertTrue(cleared)                 # 點過之後重取成功。
+        self.assertGreaterEqual(page.clicks, 1)  # 真的有去點核取方塊，而不是乾等。
+        context.close.assert_awaited_once()      # 關閉即把 cf_clearance 寫回 profile。
+
     def test_clicking_the_checkbox_clears_the_challenge_and_returns_results(self):
         source = SurugayaSearch()
         source.context = object()
